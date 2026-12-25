@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Torchlight Council</title>
+<style>
+:root{--bg:#10151c;--card:#1b2430;--ink:#f2ead8;--hot:#ffab3d;--bad:#ff6b5e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.4 Georgia,serif;text-align:center}
+main{max-width:900px;margin:auto;padding:20px}
+h1,h2{color:var(--hot);margin:.4em 0}
+button,input,select,textarea{font:inherit;padding:12px;margin:6px;border-radius:8px;border:1px solid var(--hot);background:var(--card);color:var(--ink)}
+input,select,textarea{width:min(100%,420px)}
+button{cursor:pointer}
+button.go{background:var(--hot);color:#111;font-weight:bold}
+.card{background:var(--card);border-radius:12px;padding:12px;margin:10px 0;overflow-wrap:anywhere}
+.row{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.row .card{margin:0;min-width:130px}
+.big{font-size:1.5em}.code{font:bold 4em monospace;letter-spacing:.2em;color:var(--hot)}
+.bad{color:var(--bad)}
+#qr{display:inline-block;background:#fff;padding:10px}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+"use strict";
+// ---------- Content (edit freely) ----------
+const CLASSES={Bruiser:{Might:4,Wits:0,Charm:1},Tinker:{Might:1,Wits:4,Charm:0},Crooner:{Might:0,Wits:1,Charm:4},Scrapper:{Might:2,Wits:2,Charm:2}};
+const ROOMS=[
+["A rope bridge is being chewed on by a very committed goat.","Charm"],
+["A stone door asks a riddle, then forgets the answer.","Wits"],
+["A boulder blocks the stairs. Someone has named it Kevin.","Might"],
+["A skeleton toll collector wants payment. He has no pockets.","Charm"],
+["The floor is covered in pressure plates and one suspicious sandwich.","Wits"],
+["An ogre is crying because nobody came to his recital.","Charm"],
+["The room is filling with pudding. The drain is stuck.","Might"],
+["A mimic is pretending to be a chair. Badly.","Wits"],
+["A giant crab has taken your map and looks smug about it.","Might"],
+["A library ghost will attack anyone who makes a noise. You have hiccups.","Wits"],
+["Goblins are holding a union meeting in the only hallway.","Charm"],
+["The exit lever is at the bottom of an eel tank.","Might"]];
+const BOSSES=[
+["THE TAX DRAGON has audited your party. It wants everything.","Wits"],
+["THE MOLD KING rises from the royal leftovers.","Might"],
+["THE LONELY LICH will not let you leave. Ever. He made snacks.","Charm"]];
+const BOT_PLANS=["Hit it with the smaller party member","Offer it a coupon","Pretend to be the health inspector","Dig around it with a spoon","Challenge it to a staring contest","Throw cheese and reassess","Sing until it surrenders","Build a second, friendlier problem"];
+const LOOT=["Lucky Sock","Dented Ladle","Suspicious Amulet","Ceremonial Plunger","Very Sharp Spoon"];
+
+// ---------- Helpers ----------
+const $=s=>document.querySelector(s);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const pick=a=>a[Math.random()*a.length|0];
+const shuffle=a=>a.map(v=>[Math.random(),v]).sort((x,y)=>x[0]-y[0]).map(x=>x[1]);
+const rand=()=>Math.random().toString(36).slice(2,10);
+const peerId=code=>"torchlight-council-"+code;
+let lastHtml="";
+const show=html=>{if(html!==lastHtml)$("#app").innerHTML=lastHtml=html};
+const on=(id,fn)=>{const e=$("#"+id);if(e)e.onclick=fn};
+
+// ---------- Host (the big screen, owns all game state) ----------
+function host(){
+const code=Array.from({length:4},()=>pick("ABCDEFGHJKLMNPQRSTUVWXYZ")).join("");
+const players=new Map(), crowd=new Map(), conns=new Map();
+let G={phase:"lobby"}, timer=0, run=0;
+const peer=new Peer(peerId(code));
+show("<h2>Lighting the torches...</h2>");
+peer.on("open",lobby);
+peer.on("disconnected",()=>peer.reconnect());
+peer.on("error",e=>{if(G.phase==="lobby")show(`<h2 class=bad>Connection failed: ${esc(e.type)}</h2><p>Reload to retry.</p>`)});
+peer.on("connection",c=>{
+  c.on("data",m=>handle(c,m));
+  c.on("close",()=>{for(const[id,x]of conns)if(x===c)conns.delete(id)});
+});
+
+function handle(c,m){
+  if(!m||typeof m.id!=="string")return;
+  const{id}=m;
+  if(m.t==="join"){
+    conns.set(id,c);
+    if(!players.has(id)&&!crowd.has(id)){
+      const name=String(m.name).slice(0,16)||"Nobody";
+      if(G.phase==="lobby"&&players.size<8)addPlayer(id,name,m.cls,false);
+      else crowd.set(id,{name});
+    }
+    if(G.phase==="lobby")lobby();
+    return send(id);
+  }
+  if(conns.get(id)!==c)return;
+  if(m.t==="answer"&&G.phase==="write"&&players.has(id)&&!G.answers.has(id)){
+    const text=String(m.text).trim().slice(0,140);
+    if(!text)return;
+    G.answers.set(id,text);
+    if(G.answers.size===players.size)vote();else draw();
+  }
+  if(m.t==="vote"&&G.phase==="vote"&&!G.votes.has(id)){
+    const choice=G.options[m.i];
+    if(!choice||choice.id===id)return;
+    G.votes.set(id,m.i);
+    if(allVoted())tally();else draw();
+  }
+  if(m.t==="roll"&&G.phase==="roll"&&id===G.winner.id)roll();
+}
+function addPlayer(id,name,cls,bot){
+  if(!Object.hasOwn(CLASSES,cls))cls="Scrapper";
+  players.set(id,{name,cls,bot,fame:0,items:[]});
+}
+function lobby(){
+  if(G.phase!=="lobby")return;
+  const url=location.href.split(/[?#]/)[0]+"?room="+code;
+  lastHtml="";
+  show(`<h1>Torchlight Council</h1><p>Scan, or open this page and enter the code</p><div class=code>${code}</div><div id=qr></div>
+  <div class=row>${[...players.values()].map(p=>`<div class=card><b>${esc(p.name)}</b><br>${p.cls}${p.bot?" (CPU)":""}</div>`).join("")}</div>
+  <p><button id=bot>Add CPU player</button> <button id=start class=go ${players.size?"":"disabled"}>Enter the dungeon</button></p>`);
+  new QRCode($("#qr"),{text:url,width:180,height:180});
+  on("bot",()=>{if(players.size<8){addPlayer("bot"+rand(),pick(["Gruk","Mildred","Sir Beans","Vex","Pip","Old Tam"]),pick(Object.keys(CLASSES)),true);lobby()}});
+  on("start",start);
+}
+function start(){
+  run++;
+  for(const p of players.values()){p.fame=0;p.items=[]}
+  G={hp:10,gold:0,n:0,rooms:[...shuffle(ROOMS).slice(0,6),pick(BOSSES)]};
+  room();
+}
+// Runs fn after s seconds unless the phase changes first.
+function arm(s,fn){
+  clearInterval(timer);G.left=s;
+  timer=setInterval(()=>{if(--G.left<=0){clearInterval(timer);fn()}else{const e=$("#clock");if(e)e.textContent=G.left}},1000);
+}
+function room(){
+  Object.assign(G,{phase:"write",answers:new Map(),votes:new Map(),scene:G.rooms[G.n],boss:G.n===G.rooms.length-1});
+  for(const[id,p]of players)if(p.bot)G.answers.set(id,pick(BOT_PLANS));
+  arm(75,vote);sync();
+  if(G.answers.size===players.size)vote();
+}
+function vote(){
+  G.phase="vote";
+  G.options=shuffle([...G.answers].map(([id,text])=>({id,text})));
+  if(!G.options.length)G.options=[{id:pick([...players.keys()]),text:"Stare blankly and hope"}];
+  arm(40,tally);sync();
+  // Nobody able to vote (solo or all CPU): resolve after a short read.
+  if(allVoted())arm(6,tally);
+}
+function allVoted(){
+  const voters=[...players].filter(([,p])=>!p.bot).map(([id])=>id).concat([...crowd.keys()]).filter(id=>conns.has(id));
+  return voters.every(id=>G.votes.has(id)||G.options.every(o=>o.id===id));
+}
+function tally(){
+  const score=G.options.map(()=>0);
+  for(const i of G.votes.values())score[i]++;
+  for(const[id,p]of players)if(p.bot){
+    const c=G.options.map((o,i)=>o.id===id?-1:i).filter(i=>i>=0);
+    if(c.length)score[pick(c)]++;
+  }
+  G.options.forEach((o,i)=>{o.votes=score[i];players.get(o.id).fame+=score[i]});
+  G.winner=pick(G.options.filter(o=>o.votes===Math.max(...score)));
+  G.phase="roll";
+  const p=players.get(G.winner.id);
+  arm(p.bot?4:25,roll);sync();
+}
+function roll(){
+  const p=players.get(G.winner.id), stat=G.scene[1];
+  const die=1+(Math.random()*20|0);
+  const bonus=CLASSES[p.cls][stat]+p.items.length+(G.boss?Math.floor(G.gold/30):0);
+  const dc=G.boss?14:11;
+  const ok=die===20||(die!==1&&die+bonus>=dc);
+  let note;
+  if(ok){
+    const g=10+(Math.random()*21|0);G.gold+=g;
+    const item=pick(LOOT);if(p.items.length<3)p.items.push(item);
+    note=`It works. +${g} gold`+(p.items.at(-1)===item?`, ${p.name} loots a ${item} (+1 to rolls)`:"");
+  }else{
+    G.hp=Math.max(0,G.hp-(G.boss?G.hp:3));
+    note=G.boss?"The party is flattened.":"It fails spectacularly. Party loses 3 HP.";
+  }
+  Object.assign(G,{phase:"result",die,bonus,dc,ok,note});
+  clearInterval(timer);sync();
+}
+function next(){
+  if(!G.hp||G.boss){G.phase="end";return sync()}
+  G.n++;room();
+}
+function draw(){
+  if(G.phase==="lobby")return;
+  const head=`<p>Room code <b>${code}</b> | Chamber ${G.n+1}/${G.rooms.length} | Party HP ${G.hp} | Gold ${G.gold}</p>`;
+  const scene=`<div class="card big">${esc(G.scene[0])}<br><small>Needs ${G.scene[1]}</small></div>`;
+  const clock=`<p class=big id=clock>${G.left}</p>`;
+  const hero=G.winner&&players.get(G.winner.id);
+  let body="";
+  if(G.phase==="write")body=scene+`<p>Write your plan on your phone (${G.answers.size}/${players.size})</p>`+clock+"<button id=skip>Skip wait</button>";
+  if(G.phase==="vote")body=scene+`<p>Vote for the best plan</p><div class=row>${G.options.map(o=>`<div class=card>${esc(o.text)}</div>`).join("")}</div>`+clock+"<button id=skip>Count votes</button>";
+  if(G.phase==="roll")body=scene+`<div class=card><p class=big>"${esc(G.winner.text)}"</p>${esc(hero.name)} (${G.winner.votes} votes), roll on your phone!</div><button id=skip>Roll for them</button>`;
+  if(G.phase==="result")body=scene+`<p>"${esc(G.winner.text)}" (${esc(hero.name)})</p><p class="big ${G.ok?"":"bad"}">d20: ${G.die} + ${G.bonus} vs ${G.dc}<br>${esc(G.note)}</p><button id=next class=go>Continue</button>`;
+  if(G.phase==="end")body=`<h1 class="${G.hp?"":"bad"}">${G.hp?"THE PARTY ESCAPES":"TOTAL PARTY WIPE"}</h1><p>Gold: ${G.gold}</p><h2>Fame</h2>${[...players.values()].sort((a,b)=>b.fame-a.fame).map(p=>`<div class=card>${esc(p.name)} the ${p.cls}: ${p.fame} votes</div>`).join("")}<button id=again class=go>Play again</button>`;
+  lastHtml="";show(head+body);
+  on("skip",{write:vote,vote:tally,roll}[G.phase]);
+  on("next",next);on("again",start);
+}
+function send(id){
+  const c=conns.get(id);if(!c||!c.open)return;
+  const p=players.get(id);
+  const v={phase:G.phase,player:!!p,key:run+"-"+G.n};
+  if(G.phase==="write"){v.scene=G.scene;v.done=G.answers.has(id)}
+  if(G.phase==="vote"){v.done=G.votes.has(id);v.options=G.options.map((o,i)=>({i,text:o.text,mine:o.id===id}))}
+  if(G.phase==="roll")v.yours=G.winner.id===id;
+  if(p)v.me={name:p.name,cls:p.cls,items:p.items};
+  c.send(v);
+}
+function sync(){draw();for(const id of conns.keys())send(id)}
+// Echo state back to a phone after it acts.
+const act=handle;
+handle=(c,m)=>{act(c,m);if(m&&m.t!=="join"&&conns.get(m.id)===c)send(m.id)};
+}
+
+// ---------- Phone ----------
+function join(room){
+  show(`<h1>Torchlight Council</h1>
+  <input id=code placeholder="Room code" maxlength=4 value="${esc(room)}" autocapitalize=characters><br>
+  <input id=name placeholder="Your name" maxlength=16><br>
+  <select id=cls>${Object.entries(CLASSES).map(([k,s])=>`<option value=${k}>${k} (${Object.entries(s).map(([a,b])=>a+" "+b).join(", ")})</option>`).join("")}</select><br>
+  <button id=go class=go>Join the party</button><p id=err class=bad></p>`);
+  on("go",()=>{
+    const code=$("#code").value.trim().toUpperCase();
+    if(code.length!==4)return $("#err").textContent="Enter the 4 letter code.";
+    client(code,$("#name").value.trim(),$("#cls").value);
+  });
+}
+function client(code,name,cls){
+  let id;try{id=sessionStorage.tcId||(sessionStorage.tcId=rand())}catch{id=rand()}
+  const peer=new Peer();
+  let conn;
+  const tx=m=>conn&&conn.open&&conn.send({...m,id});
+  const connect=()=>{
+    if(peer.disconnected)return peer.reconnect();
+    conn=peer.connect(peerId(code),{reliable:true});
+    conn.on("open",()=>tx({t:"join",name,cls}));
+    conn.on("data",draw);
+    conn.on("close",()=>{show("<h2>Link lost. Reconnecting...</h2>");setTimeout(connect,2000)});
+  };
+  show("<h2>Joining...</h2>");
+  peer.on("open",connect);
+  peer.on("error",e=>{show(`<h2 class=bad>${e.type==="peer-unavailable"?"Room not found":"Connection error: "+esc(e.type)}</h2><button id=back class=go>Try again</button>`);on("back",()=>{peer.destroy();join(code)})});
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden&&conn&&!conn.open&&!peer.destroyed)connect()});
+
+  function draw(v){
+    const who=v.me?`<p>${esc(v.me.name)} the ${esc(v.me.cls)}${v.me.items.length?"<br><small>"+v.me.items.map(esc).join(", ")+"</small>":""}</p>`:"<p>Audience: you get a vote</p>";
+    let body="<h2>Watch the big screen</h2>";
+    if(v.phase==="lobby")body="<h2>You're in. Waiting for the host.</h2>";
+    if(v.phase==="write"&&v.player&&!v.done)body=`<div class=card data-k="${v.key}">${esc(v.scene[0])}<br><small>Needs ${esc(v.scene[1])}</small></div><textarea id=plan maxlength=140 rows=3 placeholder="Your plan"></textarea><br><button id=send class=go>Submit plan</button>`;
+    if(v.phase==="vote"&&!v.done)body="<h2>Pick the best plan</h2>"+v.options.filter(o=>!o.mine).map(o=>`<button data-i="${o.i}">${esc(o.text)}</button><br>`).join("");
+    if(v.phase==="roll"&&v.yours)body="<h2>Your plan won.</h2><button id=roll class='go big'>ROLL THE d20</button>";
+    show(who+body);
+    on("send",()=>tx({t:"answer",text:$("#plan").value}));
+    on("roll",()=>tx({t:"roll"}));
+    document.querySelectorAll("[data-i]").forEach(b=>b.onclick=()=>tx({t:"vote",i:+b.dataset.i}));
+  }
+}
+
+// ---------- Entry ----------
+const room=new URLSearchParams(location.search).get("room");
+if(!window.Peer||!window.QRCode)show("<h2 class=bad>Libraries failed to load. Check the connection and reload.</h2>");
+else if(room)join(room);
+else{
+  show(`<h1>Torchlight Council</h1><p>Bad plans. Worse dice. Up to 8 players.</p>
+  <button id=host class=go>Host on this screen</button><button id=join>Join from this phone</button>`);
+  on("host",host);on("join",()=>join(""));
+}
+</script>
+</body>
+</html>
